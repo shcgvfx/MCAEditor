@@ -1,107 +1,86 @@
-"""Install and open MCA Editor for Maya 2027 from Maya's Python tab.
+"""Configure and open MCA Editor in Maya 2027 from Maya's Python tab.
 
-Run this file once from Maya 2027's Script Editor. It downloads the latest
-Windows Maya 2027 package listed by mcaeditor.com, installs mcaEditor.py into
-the current Maya profile's plug-ins folder, enables autoload, and opens it.
+Run this script inside Maya 2027. It uses the MCA packages already installed
+in the active profile's prefs directory and creates the missing plug-in entry
+point in the matching Maya 2027 plug-ins directory.
 """
 
-from __future__ import print_function
-
-import io
-import json
 import os
+import shutil
+import sys
 import tempfile
-import urllib.request
-import zipfile
 
 import maya.cmds as cmds
 
 
-RELEASES_URL = "https://mcaeditor.com/releases.json"
-USER_AGENT = "MCAEditor-Maya-Installer/1.0"
-MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
-
-
-def _download(url):
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        data = response.read(MAX_DOWNLOAD_BYTES + 1)
-    if len(data) > MAX_DOWNLOAD_BYTES:
-        raise RuntimeError("다운로드 파일이 100 MB 제한을 초과했습니다.")
-    return data
-
-
-def _maya_2027_install_paths():
+def _maya_2027_paths():
     version = str(cmds.about(version=True))
     if not version.startswith("2027"):
         raise RuntimeError(
-            "이 설치 스크립트는 Maya 2027 전용입니다. 현재 버전: {}".format(version)
+            "This setup script requires Maya 2027. Current version: {}".format(version)
         )
 
     prefs_dir = os.path.normpath(cmds.internalVar(userPrefDir=True))
-    maya_version_dir = os.path.dirname(prefs_dir)
-    if os.path.basename(maya_version_dir) != "2027":
+    maya_root = os.path.dirname(prefs_dir)
+    if os.path.basename(maya_root) != "2027":
+        raise RuntimeError("Could not identify the Maya 2027 profile: {}".format(prefs_dir))
+
+    required_files = (
+        os.path.join(prefs_dir, "mca_maya", "plugin_main.py"),
+        os.path.join(prefs_dir, "mca_maya", "maya_window.py"),
+    )
+    missing = [path for path in required_files if not os.path.isfile(path)]
+    if missing:
         raise RuntimeError(
-            "Maya 2027 사용자 설정 경로를 확인할 수 없습니다: {}".format(prefs_dir)
+            "MCA Editor packages are missing from the active Maya 2027 prefs directory:\n{}".format(
+                "\n".join(missing)
+            )
         )
 
-    plugins_dir = os.path.join(maya_version_dir, "plug-ins")
-    return plugins_dir, os.path.join(plugins_dir, "mcaEditor.py")
+    plugins_dir = os.path.join(maya_root, "plug-ins")
+    return prefs_dir, plugins_dir, os.path.join(plugins_dir, "mcaEditor.py")
 
 
-def _maya_2027_windows_download_url():
-    manifest = json.loads(_download(RELEASES_URL).decode("utf-8"))
-    releases = manifest.get("releases") or []
-    if not releases:
-        raise RuntimeError("공식 다운로드 목록에 릴리스가 없습니다.")
-
-    downloads = releases[0].get("downloads", {}).get("maya", {})
-    windows = downloads.get("windows", {})
-    filename = windows.get("2027")
-    if not filename:
-        raise RuntimeError(
-            "최신 공식 릴리스에 Maya 2027 Windows 빌드가 없습니다."
-        )
-    if os.path.basename(filename) != filename:
-        raise RuntimeError("다운로드 파일명이 올바르지 않습니다: {}".format(filename))
-    return "https://mcaeditor.com/downloads/maya/" + filename
-
-
-def _install_plugin(plugin_path):
-    archive_data = _download(_maya_2027_windows_download_url())
-    try:
-        archive = zipfile.ZipFile(io.BytesIO(archive_data), "r")
-    except zipfile.BadZipFile:
-        raise RuntimeError("공식 다운로드가 올바른 ZIP 파일이 아닙니다.")
-
-    with archive:
-        candidates = [
-            item for item in archive.infolist()
-            if item.filename.replace("\\", "/") == "mcaEditor.py"
-        ]
-        if len(candidates) != 1:
-            raise RuntimeError("ZIP 안에서 mcaEditor.py를 하나 찾지 못했습니다.")
-        plugin_data = archive.read(candidates[0])
-
-    if not plugin_data.startswith(b'"""') and b"maya_useNewAPI" not in plugin_data[:4096]:
-        raise RuntimeError("다운로드된 파일이 Maya 플러그인으로 확인되지 않았습니다.")
-
-    plugins_dir = os.path.dirname(plugin_path)
+def _write_plugin_loader(plugins_dir, plugin_path):
     if not os.path.isdir(plugins_dir):
         os.makedirs(plugins_dir)
+
+    loader = '''# -*- coding: utf-8 -*-
+"""MCA Editor plug-in entry point for the active Maya 2027 profile."""
+import os
+import sys
+import maya.cmds as cmds
+
+_mca_packages = os.path.normpath(cmds.internalVar(userPrefDir=True))
+if _mca_packages not in sys.path:
+    sys.path.insert(0, _mca_packages)
+
+import mca_maya.plugin_main as _mca_plugin
+
+maya_useNewAPI = True
+initializePlugin = _mca_plugin.initializePlugin
+uninitializePlugin = _mca_plugin.uninitializePlugin
+'''
+
+    current = None
+    if os.path.isfile(plugin_path):
+        with open(plugin_path, "r", encoding="utf-8-sig") as source:
+            current = source.read()
+    if current == loader:
+        return
+
+    if current is not None:
+        backup_path = plugin_path + ".bak"
+        if not os.path.exists(backup_path):
+            shutil.copy2(plugin_path, backup_path)
 
     temp_path = None
     try:
         handle, temp_path = tempfile.mkstemp(
             prefix="mcaEditor_", suffix=".py", dir=plugins_dir
         )
-        with os.fdopen(handle, "wb") as output:
-            output.write(plugin_data)
-        if os.path.isfile(plugin_path):
-            backup_path = plugin_path + ".bak"
-            if os.path.exists(backup_path):
-                os.remove(backup_path)
-            os.replace(plugin_path, backup_path)
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as target:
+            target.write(loader)
         os.replace(temp_path, plugin_path)
         temp_path = None
     finally:
@@ -110,31 +89,26 @@ def _install_plugin(plugin_path):
 
 
 def install_and_open():
-    plugins_dir, plugin_path = _maya_2027_install_paths()
-    plugin_name = "mcaEditor.py"
+    prefs_dir, plugins_dir, plugin_path = _maya_2027_paths()
+    _write_plugin_loader(plugins_dir, plugin_path)
 
-    if not os.path.isfile(plugin_path):
-        print("MCA Editor를 다운로드하고 설치합니다...")
-        _install_plugin(plugin_path)
-        print("설치 완료: {}".format(plugin_path))
-
-    if not cmds.pluginInfo(plugin_name, query=True, registered=True):
-        cmds.loadPlugin(plugin_path, quiet=True)
-    elif not cmds.pluginInfo(plugin_name, query=True, loaded=True):
-        cmds.loadPlugin(plugin_path, quiet=True)
+    if prefs_dir not in sys.path:
+        sys.path.insert(0, prefs_dir)
 
     try:
-        cmds.pluginInfo(plugin_name, edit=True, autoload=True)
-    except Exception as exc:
-        print("자동 로드 설정을 적용하지 못했습니다: {}".format(exc))
+        loaded = cmds.pluginInfo(plugin_path, query=True, loaded=True)
+    except RuntimeError:
+        loaded = False
+    if not loaded:
+        cmds.loadPlugin(plugin_path, quiet=True)
 
     from mca_maya.maya_window import show_mca_editor
     show_mca_editor()
-    print("MCA Editor가 열렸습니다.")
+    print("MCA Editor is installed and open: {}".format(plugin_path))
 
 
 try:
     install_and_open()
 except Exception as exc:
-    cmds.warning("MCA Editor 설치 실패: {}".format(exc))
+    cmds.warning("MCA Editor setup failed: {}".format(exc))
     raise
