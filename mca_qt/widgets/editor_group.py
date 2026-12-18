@@ -1310,10 +1310,49 @@ class EditorGroup(QWidget):
         close_others_action.setEnabled(
             clicked_index >= 0 and self._tab_widget.count() > 1
         )
+        if clicked_index >= 0 and self._tab_widget.count() > 1:
+            close_others_action.triggered.connect(
+                lambda: self._close_tabs_except(clicked_index)
+            )
 
         close_all_action = menu.addAction("Close All Tabs")
+        close_all_action.setEnabled(self._tab_widget.count() > 0)
+        close_all_action.triggered.connect(self._close_all_tabs)
 
         menu.exec(self._tab_widget.tabBar().mapToGlobal(pos))
+
+    def _request_close_tab(self, index):
+        """
+        Ask the host panel to close one tab (save prompts included).
+
+        We never remove the tab here: the panel owns the save prompt,
+        the buffer/recovery cleanup and the session manifest update, and
+        it listens to the tab widget's ``tabCloseRequested`` signal.
+
+        :param int index: Tab index to close.
+        """
+        if 0 <= index < self._tab_widget.count():
+            self._tab_widget.tabCloseRequested.emit(index)
+
+    def _close_tabs_except(self, keep_index):
+        """
+        Close every tab in this group except ``keep_index``.
+
+        Requests are emitted from the highest index down so a tab that
+        was already closed (or a close the user cancelled) never shifts
+        the indexes we still have to visit.
+
+        :param int keep_index: Tab index that must stay open.
+        """
+        for index in range(self._tab_widget.count() - 1, -1, -1):
+            if index == keep_index:
+                continue
+            self._request_close_tab(index)
+
+    def _close_all_tabs(self):
+        """Close every tab in this group, highest index first."""
+        for index in range(self._tab_widget.count() - 1, -1, -1):
+            self._request_close_tab(index)
 
     def _copy_tab_path(self, index):
         """
